@@ -207,7 +207,12 @@ fn resolve_decryption_key(
                                 if let Some(&target_id) = id_map.get(id) {
                                     // Verify that the target node is an element
                                     if doc.element(target_id).is_some() {
-                                        return decrypt_encrypted_key(ctx, doc, target_id, id_map);
+                                        match decrypt_encrypted_key(ctx, doc, target_id, id_map) {
+                                            Ok(key) => return Ok(key),
+                                            Err(e) => {
+                                                last_ek_error = Some(e);
+                                            }
+                                        }
                                     } else {
                                         return Err(Error::InvalidUri(format!(
                                             "cannot resolve #{id}"
@@ -1819,5 +1824,81 @@ mod tests {
         assert!(err
             .to_string()
             .contains("PBKDF2 IterationCount 4097 exceeds configured maximum 4096"));
+    }
+
+    /// XML Encryption 1.1 §3.5.3: several `RetrievalMethod` elements may
+    /// reference `EncryptedKey`s that carry the same key for different
+    /// recipients.
+    ///
+    /// The ciphertext is Merlin Hughes' interop vector
+    /// `merlin-xmlenc-five/encrypt-element-aes256-cbc-carried-kw-aes256.xml`,
+    /// with its `KeyName` replaced by two `RetrievalMethod`s. The first
+    /// `EncryptedKey` is for "ned", whose key we do not have; the second is
+    /// for "jed", whose value comes from that suite's `Readme.txt`.
+    #[test]
+    fn decrypt_tries_each_retrieval_method_encrypted_key() {
+        let xml = r##"<PurchaseOrder xmlns="urn:example:po">
+  <EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#" Type="http://www.w3.org/2001/04/xmlenc#Element">
+    <EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes256-cbc" />
+    <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
+      <RetrievalMethod Type="http://www.w3.org/2001/04/xmlenc#EncryptedKey" URI="#ek-ned" />
+      <RetrievalMethod Type="http://www.w3.org/2001/04/xmlenc#EncryptedKey" URI="#ek-jed" />
+    </KeyInfo>
+    <CipherData>
+      <CipherValue>
+        pdDtiyd7XQ/BFEEN0PMJuHnLUfCY+bJlsW+q04OiKSPnRd4/dS1tjaTfj5dPpGXe
+        cY3fJvRsq9QP1CJiwyEC/EQ1zSLbzwOtZ+NtxtsFgYvPBJ9t86ZcXIjlErQ85z3L
+        wnb8rSHpE9tu4tJ1rjgf2i6NCbdFnSMXLSDgLEs48+gkX0cJCmKxzRaSE4cV0OSl
+        hBWND4EYzX1M679VlSYrI0de+lSPO3Vx+y/TuZ5Vo+uu9+YP+ce0LRkx2BicjjsP
+        QO9sp+yjHPNDIV1Z7VHsDIWqqmBaNQo3GuzF5WzWgaXTKnPv/IgUQn+1t3EtgHyb
+        JhnfR/1em16z/Zaf9Uy1Lfd//yfEJ9BCjqwe1UjwN6ytu1v2BHd+8bVjD2o+Dg8V
+        7ayOLlkWOTOLvtJMPOXPqw==
+      </CipherValue>
+    </CipherData>
+  </EncryptedData>
+  <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
+    <EncryptedKey xmlns="http://www.w3.org/2001/04/xmlenc#" Id="ek-ned" Recipient="someone else">
+      <EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#kw-aes256" />
+      <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
+        <KeyName>ned</KeyName>
+      </KeyInfo>
+      <CipherData>
+        <CipherValue>
+          EWlIkFPGrkeW4cyjWSznLVoClVh/OEC7Klya9d9o7R6wll6JswZb2w==
+        </CipherValue>
+      </CipherData>
+    </EncryptedKey>
+    <EncryptedKey xmlns="http://www.w3.org/2001/04/xmlenc#" Id="ek-jed" Recipient="you">
+      <EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#kw-aes256" />
+      <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
+        <KeyName>jed</KeyName>
+      </KeyInfo>
+      <CipherData>
+        <CipherValue>
+          bsL63D0hPN6EOyzdgfEmKsAAvoJiGM+Wp9a9KZM92IKdl7s3YSntRg==
+        </CipherValue>
+      </CipherData>
+    </EncryptedKey>
+  </KeyInfo>
+</PurchaseOrder>"##;
+        let mut jed = bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Aes,
+                b"abcdefghijklmnopqrstuvwxyz012345",
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        );
+        jed.name = Some("jed".into());
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(jed);
+        let ctx = EncContext::new(keys);
+
+        let plaintext = decrypt(&ctx, xml).unwrap();
+
+        assert!(
+            plaintext.contains("<Number>1234 567890 12345</Number>"),
+            "{plaintext}"
+        );
     }
 }
