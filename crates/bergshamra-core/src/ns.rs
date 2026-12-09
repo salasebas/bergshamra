@@ -123,6 +123,7 @@ pub mod node {
     // Encryption elements
     pub const ENCRYPTED_DATA: &str = "EncryptedData";
     pub const ENCRYPTION_METHOD: &str = "EncryptionMethod";
+    pub const KEY_SIZE: &str = "KeySize";
     pub const ENCRYPTION_PROPERTIES: &str = "EncryptionProperties";
     pub const ENCRYPTION_PROPERTY: &str = "EncryptionProperty";
     pub const CIPHER_DATA: &str = "CipherData";

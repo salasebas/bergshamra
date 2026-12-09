@@ -55,6 +55,7 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
         .unwrap()
         .get_attribute(ns::attr::ALGORITHM)
         .ok_or_else(|| Error::MissingAttribute("Algorithm on EncryptionMethod".into()))?;
+    crate::encryption_method::check_children(&doc, enc_method_id, enc_uri)?;
 
     // Resolve decryption key
     let key_bytes = resolve_decryption_key(ctx, &doc, enc_data_id, &id_map, enc_uri)?;
@@ -260,6 +261,7 @@ fn decrypt_encrypted_key(
         .ok_or_else(|| {
             Error::MissingAttribute("Algorithm on EncryptedKey EncryptionMethod".into())
         })?;
+    crate::encryption_method::check_children(doc, enc_method_id, enc_uri)?;
 
     // Read CipherData/CipherValue
     let cipher_data_id = find_child_element(doc, enc_key_id, ns::ENC, ns::node::CIPHER_DATA)
