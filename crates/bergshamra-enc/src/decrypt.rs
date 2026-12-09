@@ -29,12 +29,7 @@ pub fn decrypt(ctx: &EncContext, xml: &str) -> Result<String, Error> {
 /// Returns the raw decrypted bytes, supporting non-UTF-8 content.
 pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
-
-    // Build ID map
-    let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
-    let extra: Vec<&str> = ctx.id_attrs.iter().map(|s| s.as_str()).collect();
-    id_attrs.extend(extra);
-    let id_map = build_id_map(&doc, &id_attrs);
+    let id_map = build_id_map(&doc, &id_attr_names(ctx));
 
     // Find first <EncryptedData> element
     let enc_data_id = find_element(&doc, ns::ENC, ns::node::ENCRYPTED_DATA)
@@ -47,8 +42,64 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
         .get_attribute(ns::attr::TYPE)
         .unwrap_or("");
 
+    let plaintext = decrypt_encrypted_data(ctx, &doc, enc_data_id, &id_map)?;
+
+    // Replace EncryptedData with plaintext
+    let result = replace_encrypted_data_bytes(xml, &doc, enc_data_id, enc_type, &plaintext)?;
+
+    // If the document declares a non-UTF-8 encoding (e.g., ISO-8859-1),
+    // convert the UTF-8 output to that encoding. The decrypted content from
+    // the cipher is always UTF-8 (xmlsec1/libxml2 stores UTF-8 internally),
+    // but the original document may use a different encoding.
+    Ok(maybe_convert_encoding(&result))
+}
+
+/// Decrypt the `<xenc:EncryptedData>` element `encrypted_data` of an
+/// already-parsed document and return its plaintext octets.
+///
+/// Use this when the document holds more than one `<EncryptedData>`, or when
+/// the caller needs the plaintext exactly as it was encrypted. `doc` is not
+/// modified, and the octets are returned as decrypted for every `Type`: no
+/// XML declaration, line-ending or empty-element normalization, or
+/// re-encoding is applied.
+///
+/// Same-document `<ds:RetrievalMethod>` and `<xenc:CipherReference>` URIs
+/// resolve against the whole of `doc`, so the key may sit anywhere in it.
+///
+/// # Errors
+///
+/// Returns [`Error::XmlStructure`] if `encrypted_data` is not an
+/// `<xenc:EncryptedData>` element, or if two different elements of `doc`
+/// share an ID value. Otherwise fails as [`decrypt_to_bytes`] does when the
+/// key, cipher data, or algorithm cannot be resolved.
+pub fn decrypt_node_plaintext(
+    ctx: &EncContext,
+    doc: &Document<'_>,
+    encrypted_data: NodeId,
+) -> Result<Vec<u8>, Error> {
+    let is_encrypted_data = doc.element(encrypted_data).is_some_and(|e| {
+        e.name.local_name.as_ref() == ns::node::ENCRYPTED_DATA
+            && e.name.namespace_uri.as_deref() == Some(ns::ENC)
+    });
+    if !is_encrypted_data {
+        return Err(Error::XmlStructure(format!(
+            "node {encrypted_data:?} is not a {{{}}}{} element",
+            ns::ENC,
+            ns::node::ENCRYPTED_DATA
+        )));
+    }
+    let id_map = build_unique_id_map(doc, &id_attr_names(ctx))?;
+    decrypt_encrypted_data(ctx, doc, encrypted_data, &id_map)
+}
+
+fn decrypt_encrypted_data(
+    ctx: &EncContext,
+    doc: &Document<'_>,
+    enc_data_id: NodeId,
+    id_map: &HashMap<String, NodeId>,
+) -> Result<Vec<u8>, Error> {
     // Read EncryptionMethod
-    let enc_method_id = find_child_element(&doc, enc_data_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
+    let enc_method_id = find_child_element(doc, enc_data_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
         .ok_or_else(|| Error::MissingElement("EncryptionMethod".into()))?;
     let enc_uri = doc
         .element(enc_method_id)
@@ -57,13 +108,13 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
         .ok_or_else(|| Error::MissingAttribute("Algorithm on EncryptionMethod".into()))?;
 
     // Resolve decryption key
-    let key_bytes = resolve_decryption_key(ctx, &doc, enc_data_id, &id_map, enc_uri)?;
+    let key_bytes = resolve_decryption_key(ctx, doc, enc_data_id, id_map, enc_uri)?;
 
     // Read CipherData/CipherValue
-    let cipher_data_id = find_child_element(&doc, enc_data_id, ns::ENC, ns::node::CIPHER_DATA)
+    let cipher_data_id = find_child_element(doc, enc_data_id, ns::ENC, ns::node::CIPHER_DATA)
         .ok_or_else(|| Error::MissingElement("CipherData".into()))?;
 
-    let cipher_bytes = read_cipher_data(ctx, &doc, cipher_data_id, &id_map)?;
+    let cipher_bytes = read_cipher_data(ctx, doc, cipher_data_id, id_map)?;
 
     // Truncate the session key to the cipher's expected size if it's longer.
     // xmlsec1 may wrap a larger key than the EncryptionMethod requires
@@ -77,16 +128,13 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
 
     // Decrypt
     let cipher_alg = bergshamra_crypto::cipher::from_uri(enc_uri)?;
-    let plaintext = cipher_alg.decrypt(effective_key, &cipher_bytes)?;
+    cipher_alg.decrypt(effective_key, &cipher_bytes)
+}
 
-    // Replace EncryptedData with plaintext
-    let result = replace_encrypted_data_bytes(xml, &doc, enc_data_id, enc_type, &plaintext)?;
-
-    // If the document declares a non-UTF-8 encoding (e.g., ISO-8859-1),
-    // convert the UTF-8 output to that encoding. The decrypted content from
-    // the cipher is always UTF-8 (xmlsec1/libxml2 stores UTF-8 internally),
-    // but the original document may use a different encoding.
-    Ok(maybe_convert_encoding(&result))
+fn id_attr_names(ctx: &EncContext) -> Vec<&str> {
+    let mut names = vec!["Id", "ID", "id", "AssertionID"];
+    names.extend(ctx.id_attrs.iter().map(String::as_str));
+    names
 }
 
 /// If the output declares `encoding="ISO-8859-1"` (or similar Latin-1 variant),
@@ -1660,6 +1708,26 @@ fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> HashMap<String, Node
     map
 }
 
+fn build_unique_id_map(
+    doc: &Document<'_>,
+    attr_names: &[&str],
+) -> Result<HashMap<String, NodeId>, Error> {
+    let mut map = HashMap::new();
+    for node_id in doc.descendants(doc.root()) {
+        if let Some(elem) = doc.element(node_id) {
+            for attr_name in attr_names {
+                if let Some(val) = elem.get_attribute(attr_name) {
+                    let previous = map.insert(val.to_owned(), node_id);
+                    if previous.is_some_and(|previous| previous != node_id) {
+                        return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
 /// Convert a `kryptering::Error` to a `bergshamra_core::Error`.
 fn map_kryptering_err(e: kryptering::Error) -> Error {
     match e {
@@ -1819,5 +1887,147 @@ mod tests {
         assert!(err
             .to_string()
             .contains("PBKDF2 IterationCount 4097 exceeds configured maximum 4096"));
+    }
+
+    fn named_aes256_key(name: &str, byte: u8) -> bergshamra_keys::Key {
+        let data = bergshamra_keys::KeyData::from_symmetric_bytes(
+            kryptering::KeyAlgorithm::Aes,
+            &[byte; 32],
+        )
+        .unwrap();
+        bergshamra_keys::Key::new(data, bergshamra_keys::KeyUsage::Any).with_name(name)
+    }
+
+    fn context_with(keys: Vec<bergshamra_keys::Key>) -> EncContext {
+        let mut manager = bergshamra_keys::KeysManager::new();
+        for key in keys {
+            manager.add_key(key);
+        }
+        EncContext::new(manager)
+    }
+
+    fn encrypted_data_under_key_name(key_name: &str, key_byte: u8, plaintext: &[u8]) -> String {
+        let template = format!(
+            r#"<xenc:EncryptedData xmlns:xenc="{enc}" Type="{element}"><xenc:EncryptionMethod Algorithm="{aes256}"/><ds:KeyInfo xmlns:ds="{dsig}"><ds:KeyName>{key_name}</ds:KeyName></ds:KeyInfo><xenc:CipherData><xenc:CipherValue></xenc:CipherValue></xenc:CipherData></xenc:EncryptedData>"#,
+            enc = ns::ENC,
+            element = ns::ENC_TYPE_ELEMENT,
+            dsig = ns::DSIG,
+            aes256 = algorithm::AES256_CBC,
+        );
+        let ctx = context_with(vec![named_aes256_key(key_name, key_byte)]);
+        crate::encrypt::encrypt(&ctx, &template, plaintext).unwrap()
+    }
+
+    fn encrypted_data_and_detached_session_key(plaintext: &[u8]) -> (String, String) {
+        let template = format!(
+            r#"<xenc:EncryptedData xmlns:xenc="{enc}" Type="{element}"><xenc:EncryptionMethod Algorithm="{aes128}"/><ds:KeyInfo xmlns:ds="{dsig}"><xenc:EncryptedKey Id="session-key"><xenc:EncryptionMethod Algorithm="{kw_aes256}"/><ds:KeyInfo><ds:KeyName>kek</ds:KeyName></ds:KeyInfo><xenc:CipherData><xenc:CipherValue></xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue></xenc:CipherValue></xenc:CipherData></xenc:EncryptedData>"#,
+            enc = ns::ENC,
+            element = ns::ENC_TYPE_ELEMENT,
+            dsig = ns::DSIG,
+            aes128 = algorithm::AES128_CBC,
+            kw_aes256 = algorithm::KW_AES256,
+        );
+        let ctx = context_with(vec![named_aes256_key("kek", 0x42)]);
+        let encrypted = crate::encrypt::encrypt(&ctx, &template, plaintext).unwrap();
+
+        let key_start = encrypted.find("<xenc:EncryptedKey").unwrap();
+        let key_end =
+            encrypted.find("</xenc:EncryptedKey>").unwrap() + "</xenc:EncryptedKey>".len();
+        let encrypted_key = encrypted[key_start..key_end].replacen(
+            "<xenc:EncryptedKey",
+            &format!(
+                r#"<xenc:EncryptedKey xmlns:xenc="{}" xmlns:ds="{}""#,
+                ns::ENC,
+                ns::DSIG
+            ),
+            1,
+        );
+        let encrypted_data = format!(
+            r##"{}<ds:RetrievalMethod URI="#session-key" Type="{}"/>{}"##,
+            &encrypted[..key_start],
+            algorithm::ENCRYPTED_KEY,
+            &encrypted[key_end..]
+        );
+        (encrypted_data, encrypted_key)
+    }
+
+    fn encrypted_data_nodes(doc: &Document<'_>) -> Vec<NodeId> {
+        doc.get_elements_by_tag_name_ns(ns::ENC, ns::node::ENCRYPTED_DATA)
+    }
+
+    #[test]
+    fn decrypt_node_plaintext_decrypts_the_given_encrypted_data() {
+        let first = encrypted_data_under_key_name("first", 0x11, b"<First/>");
+        let second = encrypted_data_under_key_name("second", 0x22, b"<Second/>");
+        let xml = format!("<Message><A>{first}</A><B>{second}</B></Message>");
+        let doc = uppsala::parse(&xml).unwrap();
+        let ctx = context_with(vec![
+            named_aes256_key("first", 0x11),
+            named_aes256_key("second", 0x22),
+        ]);
+
+        let plaintext = decrypt_node_plaintext(&ctx, &doc, encrypted_data_nodes(&doc)[1]).unwrap();
+
+        assert_eq!(plaintext, b"<Second/>");
+    }
+
+    #[test]
+    fn decrypt_node_plaintext_resolves_a_key_outside_the_element_and_keeps_octets() {
+        let encrypted_plaintext =
+            b"<a:Assertion xmlns:a=\"urn:a\" >\r\n  <a:Empty></a:Empty> <a:Spaced />\n</a:Assertion>";
+        let (encrypted_data, encrypted_key) =
+            encrypted_data_and_detached_session_key(encrypted_plaintext);
+        let xml = format!(
+            "<Message><Encrypted>{encrypted_data}</Encrypted><Keys>{encrypted_key}</Keys></Message>"
+        );
+        let doc = uppsala::parse(&xml).unwrap();
+        let ctx = context_with(vec![named_aes256_key("kek", 0x42)]);
+
+        let plaintext = decrypt_node_plaintext(&ctx, &doc, encrypted_data_nodes(&doc)[0]).unwrap();
+
+        assert_eq!(plaintext, encrypted_plaintext);
+    }
+
+    #[test]
+    fn decrypt_node_plaintext_rejects_a_node_that_is_not_encrypted_data() {
+        let encrypted_data = encrypted_data_under_key_name("key", 0x11, b"<Secret/>");
+        let xml = format!("<Message>{encrypted_data}</Message>");
+        let doc = uppsala::parse(&xml).unwrap();
+        let message = doc.document_element().unwrap();
+        let ctx = context_with(vec![named_aes256_key("key", 0x11)]);
+
+        let err = decrypt_node_plaintext(&ctx, &doc, message).unwrap_err();
+
+        assert!(matches!(err, Error::XmlStructure(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn decrypt_node_plaintext_rejects_duplicate_ids() {
+        let (encrypted_data, encrypted_key) = encrypted_data_and_detached_session_key(b"<Secret/>");
+        let xml = format!(
+            "<Message>{encrypted_data}<Keys>{encrypted_key}</Keys><Other>{encrypted_key}</Other></Message>"
+        );
+        let doc = uppsala::parse(&xml).unwrap();
+        let ctx = context_with(vec![named_aes256_key("kek", 0x42)]);
+
+        let err = decrypt_node_plaintext(&ctx, &doc, encrypted_data_nodes(&doc)[0]).unwrap_err();
+
+        assert!(
+            matches!(&err, Error::XmlStructure(msg) if msg == "duplicate ID: session-key"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decrypt_node_plaintext_accepts_an_id_attribute_registered_twice() {
+        let encrypted_data = encrypted_data_under_key_name("key", 0x11, b"<Secret/>");
+        let xml = format!(r#"<Message ID="message">{encrypted_data}</Message>"#);
+        let doc = uppsala::parse(&xml).unwrap();
+        let mut ctx = context_with(vec![named_aes256_key("key", 0x11)]);
+        ctx.add_id_attr("ID");
+
+        let plaintext = decrypt_node_plaintext(&ctx, &doc, encrypted_data_nodes(&doc)[0]).unwrap();
+
+        assert_eq!(plaintext, b"<Secret/>");
     }
 }
