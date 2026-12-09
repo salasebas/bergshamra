@@ -1347,15 +1347,17 @@ fn replace_encrypted_data_bytes(
         return Ok(plaintext.to_vec());
     }
 
-    // If no Type is specified but EncryptedData has a MimeType that's not XML,
-    // treat the plaintext as opaque data.
+    // With no Type, the plaintext is opaque data (XML Encryption 1.1 §4.2).
+    // It goes back into the document only when EncryptedData sits inside one
+    // and its MimeType does not name a non-XML format.
     if enc_type.is_empty() {
+        let is_document_root = doc.document_element() == Some(enc_data_id);
         let mime = doc
             .element(enc_data_id)
             .unwrap()
             .get_attribute("MimeType")
             .unwrap_or("");
-        if !mime.is_empty() && !mime.contains("xml") {
+        if is_document_root || (!mime.is_empty() && !mime.contains("xml")) {
             return Ok(plaintext.to_vec());
         }
     }
@@ -1747,6 +1749,38 @@ mod tests {
         let ctx = EncContext::new(bergshamra_keys::KeysManager::new());
         let result = read_cipher_data(&ctx, &doc, root, &id_map).unwrap();
         assert_eq!(result, b"Hello World");
+    }
+
+    /// Without a `Type`, the plaintext is an opaque octet stream (XML
+    /// Encryption 1.1 §4.2). When `EncryptedData` is the whole document,
+    /// decryption returns those octets as they were encrypted, like xmlsec1,
+    /// also when they look like XML. Inside a document, `decrypt` still puts
+    /// the plaintext back and returns the document.
+    #[test]
+    fn decrypt_untyped_encrypted_data() {
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Aes,
+                &[0x42; 32],
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let ctx = EncContext::new(keys);
+        let template = format!(
+            r#"<xenc:EncryptedData xmlns:xenc="{enc}"><xenc:EncryptionMethod Algorithm="{aes}"/><xenc:CipherData><xenc:CipherValue/></xenc:CipherData></xenc:EncryptedData>"#,
+            enc = ns::ENC,
+            aes = algorithm::AES256_CBC,
+        );
+        let plaintext = "<root>\r\n  <empty></empty>\r\n</root>";
+        let encrypted = crate::encrypt::encrypt(&ctx, &template, plaintext.as_bytes()).unwrap();
+
+        assert_eq!(decrypt(&ctx, &encrypted).unwrap(), plaintext);
+
+        let encrypted = crate::encrypt::encrypt(&ctx, &template, b"<a>x</a>").unwrap();
+        let document = format!("<wrap>{encrypted}</wrap>");
+        assert_eq!(decrypt(&ctx, &document).unwrap(), "<wrap><a>x</a></wrap>");
     }
 
     /// The configured PBKDF2 iteration cap is inclusive.
