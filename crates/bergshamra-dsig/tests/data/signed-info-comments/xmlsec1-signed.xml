@@ -1,0 +1,23 @@
+<Envelope>
+  <Data Id="data">Hello, World!</Data>
+  <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+    <ds:SignedInfo>
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#WithComments"/>
+      <!-- signed comment -->
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:Reference URI="#data">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue>msCEm/z/+414CJbaJ/u6eiRCpIgxRn+jIIJ7KAnmShc=</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue>A2CYeQkoBZsyRylwMpDFpWJqpLR4/tGWUKqYbtp8lf3eyGHGEeORt33cEVLrjalb
+WxAHXyg9mFDAS8pLWsbGfBZGiQR4sJMW1p+WDciu5YdPzMK6gJVUr9idrbddPmCR
+AdHgwJUBJvs2BTg3CjIVk5Iz+vvP+z3prbKK9Tsjo7X3PsTIHgLIO+JucQkIQpVH
+XAoRi8EXtl7SiTVpUquERgiTEgCTGw/+wTEu5HiKTF6X4TR8IEaD43WNH5yEs5rW
+8bwRFgXsg7B1/6NtgUPJR7u2B6VrWBOEAoW2cLVwbkghmQxiH3Jj93r2tY02wJe5
+YfZRwKXagNhcgMmALUTncw==</ds:SignatureValue>
+  </ds:Signature>
+</Envelope>

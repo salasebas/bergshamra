@@ -416,7 +416,7 @@ fn verify_signature_node(
 
     // 5. Canonicalize <SignedInfo>
     // We need to canonicalize the SignedInfo element as a document subset
-    let signed_info_ns = NodeSet::tree_without_comments(signed_info, doc);
+    let signed_info_ns = NodeSet::tree_with_comments(signed_info, doc);
     let c14n_signed_info = bergshamra_c14n::canonicalize_doc(
         doc,
         c14n_mode,
@@ -5524,5 +5524,75 @@ mod tests {
         assert!(message.contains("512-bit RSA key") && message.contains("unsupported"));
         #[cfg(feature = "rustcrypto")]
         assert!(message.contains("RSA SPKI import failed"), "{message}");
+    }
+
+    const SIGNED_INFO_COMMENT_TEMPLATE: &str =
+        include_str!("../tests/data/signed-info-comments/template.xml");
+    const SIGNED_INFO_COMMENT_XMLSEC1: &str =
+        include_str!("../tests/data/signed-info-comments/xmlsec1-signed.xml");
+    const RSA_2048_KEY_PEM: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-data/keys/rsa/rsa-2048-key.pem"
+    ));
+    const RSA_2048_CERT_PEM: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-data/keys/rsa/rsa-2048-cert.pem"
+    ));
+
+    fn rsa_2048_verify_ctx() -> DsigContext {
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(
+            bergshamra_keys::loader::load_x509_cert_pem(RSA_2048_CERT_PEM)
+                .expect("test-data RSA certificate must load"),
+        );
+        DsigContext::new(keys)
+    }
+
+    fn signed_info_comment_added_after_signing(c14n_method: &str) -> String {
+        let template = SIGNED_INFO_COMMENT_TEMPLATE
+            .replace("\n      <!-- signed comment -->", "")
+            .replace(algorithm::EXC_C14N_WITH_COMMENTS, c14n_method);
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(
+            bergshamra_keys::loader::load_pem_auto(RSA_2048_KEY_PEM, None)
+                .expect("test-data RSA private key must load"),
+        );
+        let signed = crate::sign::sign(&DsigContext::new_permissive(keys), &template)
+            .expect("template without a comment should sign");
+        signed.replacen(
+            "<ds:SignatureMethod",
+            "<!-- added after signing --><ds:SignatureMethod",
+            1,
+        )
+    }
+
+    #[test]
+    fn test_verify_accepts_xmlsec1_signature_over_signed_info_comment() {
+        let result = verify(&rsa_2048_verify_ctx(), SIGNED_INFO_COMMENT_XMLSEC1)
+            .expect("verify should not error");
+        assert!(
+            result.is_valid(),
+            "xmlsec1 signs the SignedInfo comment under #WithComments: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_verify_rejects_comment_added_to_signed_info_under_with_comments() {
+        let xml = signed_info_comment_added_after_signing(algorithm::EXC_C14N_WITH_COMMENTS);
+        let result = verify(&rsa_2048_verify_ctx(), &xml).expect("verify should not error");
+        assert!(
+            !result.is_valid(),
+            "a comment added to SignedInfo must break a #WithComments signature"
+        );
+    }
+
+    #[test]
+    fn test_verify_ignores_comment_added_to_signed_info_without_comments() {
+        let xml = signed_info_comment_added_after_signing(algorithm::EXC_C14N);
+        let result = verify(&rsa_2048_verify_ctx(), &xml).expect("verify should not error");
+        assert!(
+            result.is_valid(),
+            "exc-c14n without comments leaves SignedInfo comments unsigned: {result:?}"
+        );
     }
 }

@@ -261,7 +261,7 @@ pub fn sign_owned(ctx: &DsigContext, mut result_xml: String) -> Result<String, E
         find_child_element(&updated_doc, updated_sig, ns::DSIG, ns::node::SIGNED_INFO)
             .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
 
-    let signed_info_ns = NodeSet::tree_without_comments(updated_signed_info, &updated_doc);
+    let signed_info_ns = NodeSet::tree_with_comments(updated_signed_info, &updated_doc);
     let c14n_signed_info = bergshamra_c14n::canonicalize_doc(
         &updated_doc,
         c14n_mode,
@@ -699,7 +699,7 @@ pub fn sign_document_node(
         }
     }
 
-    let signed_info_ns = NodeSet::tree_without_comments(signed_info, doc);
+    let signed_info_ns = NodeSet::tree_with_comments(signed_info, doc);
     let c14n_signed_info = bergshamra_c14n::canonicalize_doc(
         doc,
         c14n_mode,
@@ -2964,5 +2964,36 @@ mod tests {
             result.is_valid(),
             "signed borrowed document must verify: {result:?}"
         );
+    }
+
+    const SIGNED_INFO_COMMENT_TEMPLATE: &str =
+        include_str!("../tests/data/signed-info-comments/template.xml");
+    const SIGNED_INFO_COMMENT_XMLSEC1: &str =
+        include_str!("../tests/data/signed-info-comments/xmlsec1-signed.xml");
+
+    fn signature_value(doc: &Document<'_>) -> String {
+        let node = find_element(doc, ns::DSIG, ns::node::SIGNATURE_VALUE)
+            .expect("signed XML must have a SignatureValue");
+        doc.text_content_deep(node).split_whitespace().collect()
+    }
+
+    fn xmlsec1_signature_value() -> String {
+        let doc = uppsala::parse(SIGNED_INFO_COMMENT_XMLSEC1).expect("fixture must parse");
+        signature_value(&doc)
+    }
+
+    #[test]
+    fn sign_matches_xmlsec1_over_signed_info_comment() {
+        let signed = sign(&rsa_cert_signing_context(), SIGNED_INFO_COMMENT_TEMPLATE)
+            .expect("template should sign");
+        let doc = uppsala::parse(&signed).expect("signed XML must parse");
+        assert_eq!(signature_value(&doc), xmlsec1_signature_value());
+    }
+
+    #[test]
+    fn sign_document_matches_xmlsec1_over_signed_info_comment() {
+        let mut doc = uppsala::parse(SIGNED_INFO_COMMENT_TEMPLATE).expect("template must parse");
+        sign_document(&rsa_cert_signing_context(), &mut doc).expect("template should sign");
+        assert_eq!(signature_value(&doc), xmlsec1_signature_value());
     }
 }
