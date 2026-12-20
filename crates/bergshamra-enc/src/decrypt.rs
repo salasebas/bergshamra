@@ -172,8 +172,6 @@ fn utf8_to_latin1(data: &[u8]) -> Vec<u8> {
     out
 }
 
-const MAX_RETRIEVED_KEYS: usize = 16;
-
 /// Resolve the decryption key from KeyInfo or EncryptedKey.
 fn resolve_decryption_key(
     ctx: &EncContext,
@@ -232,6 +230,7 @@ fn resolve_decryption_key(
         }
 
         let mut targets = Vec::new();
+        let mut seen = HashSet::new();
         for child_id in doc.children(ki_id) {
             let elem = match doc.element(child_id) {
                 Some(e) => e,
@@ -293,15 +292,9 @@ fn resolve_decryption_key(
                     "invalid EncryptedKey reference #{id}"
                 )));
             }
-            if targets.contains(&target_id) {
-                continue;
+            if seen.insert(target_id) {
+                targets.push(target_id);
             }
-            if targets.len() == MAX_RETRIEVED_KEYS {
-                return Err(Error::Key(
-                    "too many distinct EncryptedKey references".into(),
-                ));
-            }
-            targets.push(target_id);
         }
 
         crate::encrypt::direct_ml_kem_recipient(doc, targets.iter().copied())?;

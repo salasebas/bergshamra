@@ -80,16 +80,35 @@ fn failed_retrieval_does_not_use_a_raw_key() {
 }
 
 #[test]
-fn bounds_distinct_retrievals() {
-    let mut ids = vec!["ek-ned"; 17];
-    ids.push("ek-jed");
-    let ctx = context();
-    assert!(decrypt(&ctx, &document(&ids)).is_ok());
+fn retrieval_attempts_each_target_once_until_success() {
+    use bergshamra_core::algorithm::KW_AES256;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
-    for count in [15, 16] {
-        let names: Vec<_> = (0..count).map(|i| format!("ned-{i}")).collect();
-        let mut ids: Vec<_> = names.iter().map(String::as_str).collect();
-        ids.push("ek-jed");
+    struct CountingUnwrapper(Arc<AtomicUsize>);
+
+    impl kryptering::KeyWrapper for CountingUnwrapper {
+        fn wrap(&self, _: &[u8]) -> Result<Vec<u8>, kryptering::Error> {
+            unreachable!()
+        }
+
+        fn unwrap(&self, wrapped: &[u8]) -> Result<Vec<u8>, kryptering::Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            bergshamra_crypto::keywrap::from_uri(KW_AES256)
+                .unwrap()
+                .unwrap(b"abcdefghijklmnopqrstuvwxyz012345", wrapped)
+                .map_err(|err| kryptering::Error::Crypto(err.to_string()))
+        }
+    }
+
+    let names: Vec<_> = (0..17).map(|i| format!("ned-{i}")).collect();
+    let failed: Vec<_> = names.iter().map(String::as_str).collect();
+    for (position, expected_calls) in [(Some(0), 1), (Some(17), 18), (None, 17)] {
+        let mut ids = failed.clone();
+        if let Some(index) = position {
+            ids.insert(index, "ek-jed");
+        }
+        ids.extend_from_within(..);
         let xml = document(&ids);
         let start = xml.find("<EncryptedKey ").unwrap();
         let end = xml.find("</EncryptedKey>").unwrap() + "</EncryptedKey>".len();
@@ -98,11 +117,17 @@ fn bounds_distinct_retrievals() {
             .iter()
             .map(|name| ned.replace("ek-ned", name))
             .collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ctx = context()
+            .with_hsm_key_unwrapper(Box::new(CountingUnwrapper(calls.clone())), &[KW_AES256]);
         let result = decrypt(&ctx, &xml.replace(ned, &keys));
-        if count == 15 {
-            assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+        if position.is_some() {
+            assert!(result
+                .unwrap()
+                .contains("<Number>1234 567890 12345</Number>"));
         } else {
-            assert!(matches!(result, Err(bergshamra_core::Error::Key(_))));
+            assert!(matches!(result, Err(bergshamra_core::Error::Crypto(_))));
         }
     }
 }
